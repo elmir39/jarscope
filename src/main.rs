@@ -6,7 +6,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use jarscope::find::{Query, find};
 use jarscope::jar::{read_info, read_names, scan_jar};
-use jarscope::json::{write_info, write_version};
+use jarscope::json::{write_find, write_info, write_list, write_version};
 use jarscope::render::{
     render_find, render_find_summary, render_info, render_list, render_version,
 };
@@ -118,9 +118,14 @@ fn main() -> ExitCode {
         },
         Command::List { jar, classes_only } => match read_names(&jar) {
             Ok(names) => {
-                let mut out = BufWriter::new(io::stdout().lock());
-                let result = render_list(&mut out, &names, classes_only).and_then(|()| out.flush());
-                stdout_result(result, ExitCode::SUCCESS)
+                if json {
+                    write_json(|out| write_list(out, &jar, &names, classes_only))
+                } else {
+                    let mut out = BufWriter::new(io::stdout().lock());
+                    let result =
+                        render_list(&mut out, &names, classes_only).and_then(|()| out.flush());
+                    stdout_result(result, ExitCode::SUCCESS)
+                }
             }
             Err(err) => fail(&err),
         },
@@ -155,7 +160,14 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::SUCCESS
             };
-            let code = write_stdout(&render_find(&report, &query), code);
+            let code = if json {
+                let mut out = BufWriter::new(io::stdout().lock());
+                let result =
+                    write_find(&mut out, &class, &query, &report).and_then(|()| out.flush());
+                stdout_result(result, code)
+            } else {
+                write_stdout(&render_find(&report, &query), code)
+            };
             let summary = render_find_summary(&report, elapsed);
             let _ = write!(io::stderr().lock(), "{summary}");
             code

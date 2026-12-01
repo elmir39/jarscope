@@ -1127,3 +1127,219 @@ fn help_shows_json_flag() {
         assert!(text.contains("--json"), "{text}");
     }
 }
+
+fn json_stdout(args: &[&std::ffi::OsStr], code: i32) -> (serde_json::Value, String) {
+    let out = jarscope().args(args).output().expect("run");
+    assert_eq!(out.status.code(), Some(code));
+    (
+        serde_json::from_slice(&out.stdout).expect("json"),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn list_json_matches_text() {
+    let dir = TempDir::new().expect("tempdir");
+    let jar = json_jar(dir.path());
+    let text = jarscope().arg("list").arg(&jar).output().expect("run");
+    let text = String::from_utf8(text.stdout).expect("utf-8");
+    let (v, _) = json_stdout(&["list".as_ref(), jar.as_os_str(), "--json".as_ref()], 0);
+    assert_eq!(v["path"], jar.display().to_string());
+    let entries: Vec<&str> = v["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e.as_str().expect("str"))
+        .collect();
+    assert_eq!(entries.join("\n") + "\n", text);
+}
+
+#[test]
+fn list_classes_only_json() {
+    let dir = TempDir::new().expect("tempdir");
+    let jar = json_jar(dir.path());
+    let (v, _) = json_stdout(
+        &[
+            "--json".as_ref(),
+            "list".as_ref(),
+            "--classes-only".as_ref(),
+            jar.as_os_str(),
+        ],
+        0,
+    );
+    let text = jarscope()
+        .args(["list", "--classes-only"])
+        .arg(&jar)
+        .output()
+        .expect("run");
+    let text = String::from_utf8(text.stdout).expect("utf-8");
+    let lines: Vec<String> = v["classes"]
+        .as_array()
+        .expect("classes")
+        .iter()
+        .map(|c| match c["location"].as_str() {
+            Some(l) => format!("{} ({l})", c["name"].as_str().expect("name")),
+            None => c["name"].as_str().expect("name").to_string(),
+        })
+        .collect();
+    assert_eq!(lines.join("\n") + "\n", text);
+    assert!(v["classes"][0]["location"].is_null());
+    assert_eq!(v["classes"][3]["location"], "META-INF/versions/9");
+}
+
+#[test]
+fn find_json_found_and_not_found() {
+    let (dir, a, b) = find_tree();
+    let (v, err) = json_stdout(
+        &[
+            "find".as_ref(),
+            "com.foo.Bar".as_ref(),
+            dir.path().as_os_str(),
+            "--json".as_ref(),
+        ],
+        0,
+    );
+    assert_eq!(v["query"], "com.foo.Bar");
+    assert_eq!(v["pattern"], false);
+    assert_eq!(v["matches"][0]["path"], a);
+    assert_eq!(v["matches"][1]["path"], b);
+    assert_eq!(
+        v["matches"][0]["classes"],
+        serde_json::json!([{"name": "com.foo.Bar", "location": null}])
+    );
+    assert_eq!(v["jars"], 3);
+    assert_eq!(v["skipped"], 0);
+    assert!(err.contains("2 matches in 3 jars"), "{err}");
+    let text = jarscope()
+        .args(["find", "com.foo.Bar"])
+        .arg(dir.path())
+        .output()
+        .expect("run");
+    assert_eq!(String::from_utf8_lossy(&text.stdout), format!("{a}\n{b}\n"));
+
+    let (v, _) = json_stdout(
+        &[
+            "find".as_ref(),
+            "com.Nope".as_ref(),
+            dir.path().as_os_str(),
+            "--json".as_ref(),
+        ],
+        1,
+    );
+    assert_eq!(v["matches"], serde_json::json!([]));
+
+    let (v, _) = json_stdout(
+        &[
+            "find".as_ref(),
+            "com.foo.Bar*".as_ref(),
+            dir.path().as_os_str(),
+            "--json".as_ref(),
+        ],
+        0,
+    );
+    assert_eq!(v["pattern"], true);
+    assert_eq!(
+        v["matches"][1]["classes"]
+            .as_array()
+            .expect("classes")
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn find_json_corrupt_jar_is_skipped_with_a_warning() {
+    let (dir, _, _) = find_tree();
+    std::fs::write(dir.path().join("bad.jar"), b"garbage garbage").expect("write");
+    let (v, err) = json_stdout(
+        &[
+            "find".as_ref(),
+            "com.foo.Bar".as_ref(),
+            dir.path().as_os_str(),
+            "--json".as_ref(),
+        ],
+        0,
+    );
+    assert_eq!(v["skipped"], 1);
+    let warnings = v["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1);
+    let w = warnings[0].as_str().expect("str");
+    assert!(err.contains(&format!("warning: {w}\n")), "{err}");
+    assert!(err.contains(", 1 skipped ("), "{err}");
+}
+
+#[test]
+fn find_json_nested() {
+    let dir = TempDir::new().expect("tempdir");
+    let inner = common::jar_bytes(&[("com/In.class", class_bytes(0, 52))]);
+    let outer = make_jar(dir.path(), "outer.jar", &[("META-INF/jars/in.jar", inner)]);
+    let (v, _) = json_stdout(
+        &[
+            "find".as_ref(),
+            "--nested".as_ref(),
+            "com.In".as_ref(),
+            dir.path().as_os_str(),
+            "--json".as_ref(),
+        ],
+        0,
+    );
+    assert_eq!(
+        v["matches"][0]["path"],
+        format!("{}!/META-INF/jars/in.jar", outer.display())
+    );
+}
+
+#[test]
+fn list_and_find_json_errors_leave_stdout_empty() {
+    let dir = TempDir::new().expect("tempdir");
+    let txt = dir.path().join("x.txt");
+    std::fs::write(&txt, b"not a zip").expect("write");
+    let cases: Vec<Vec<std::ffi::OsString>> = vec![
+        vec!["list".into(), dir.path().join("missing.jar").into()],
+        vec!["list".into(), "--classes-only".into(), txt.clone().into()],
+        vec![
+            "find".into(),
+            "com.A".into(),
+            dir.path().join("missing").into(),
+        ],
+        vec!["find".into(), "com.A".into(), txt.into()],
+        vec!["find".into(), "".into(), dir.path().into()],
+    ];
+    for args in cases {
+        let out = jarscope().args(&args).arg("--json").output().expect("run");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
+    }
+}
+
+#[test]
+fn list_and_find_json_into_closed_stdout_do_not_panic() {
+    use std::process::{Command as Std, Stdio};
+    let dir = TempDir::new().expect("tempdir");
+    let names: Vec<String> = (0..20000).map(|i| format!("p/C{i}.class")).collect();
+    let entries: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), Vec::new())).collect();
+    let jar = make_jar(dir.path(), "big.jar", &entries);
+    let runs: Vec<Vec<std::ffi::OsString>> = vec![
+        vec!["list".into(), "--json".into(), jar.clone().into()],
+        vec![
+            "list".into(),
+            "--json".into(),
+            "--classes-only".into(),
+            jar.clone().into(),
+        ],
+        vec!["find".into(), "--json".into(), "p.*".into(), jar.into()],
+    ];
+    for args in runs {
+        let mut child = Std::new(assert_cmd::cargo::cargo_bin("jarscope"))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait");
+        assert_ne!(out.status.code(), Some(101), "{args:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+    }
+}

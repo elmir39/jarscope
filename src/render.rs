@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::classfile::java_version;
 use crate::find::{FindReport, Location, Query};
 use crate::jar::{EntryNames, JarInfo, JarReport};
-use crate::names::{class_name, sort_classes, sort_for_list};
+use crate::names::{ClassName, class_name, sort_classes, sort_for_list};
 
 const MAX_LISTED: usize = 10;
 
@@ -136,20 +136,28 @@ pub fn render_version(report: &JarReport) -> String {
     sections.join("\n")
 }
 
+pub(crate) fn sorted_names(names: &EntryNames) -> Vec<&str> {
+    let mut names: Vec<&str> = names.iter().collect();
+    sort_for_list(&mut names);
+    names
+}
+
+pub(crate) fn sorted_classes(names: &EntryNames) -> Vec<ClassName> {
+    let mut classes: Vec<_> = names.iter().filter_map(class_name).collect();
+    sort_classes(&mut classes);
+    classes
+}
+
 pub fn render_list(out: &mut impl Write, names: &EntryNames, classes_only: bool) -> io::Result<()> {
     if classes_only {
-        let mut classes: Vec<_> = names.iter().filter_map(class_name).collect();
-        sort_classes(&mut classes);
-        for c in &classes {
+        for c in &sorted_classes(names) {
             match c.release {
                 Some(r) => writeln!(out, "{} (META-INF/versions/{r})", c.name)?,
                 None => writeln!(out, "{}", c.name)?,
             }
         }
     } else {
-        let mut names: Vec<&str> = names.iter().collect();
-        sort_for_list(&mut names);
-        for n in names {
+        for n in sorted_names(names) {
             out.write_all(n.as_bytes())?;
             out.write_all(b"\n")?;
         }
