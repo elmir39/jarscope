@@ -24,6 +24,7 @@ fn assert_error_for(cmd: &str, path: &Path, needle: Option<&str>) {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.starts_with("error: "), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
     if let Some(n) = needle {
         assert!(err.contains(n), "{err}");
     }
@@ -83,6 +84,15 @@ fn random_bytes_are_not_a_zip_file() {
         .collect();
     std::fs::write(&p, bytes).expect("write");
     assert_error(&p, Some("not a ZIP file"));
+    for args in [&["find", "a.B"][..], &["find", "--nested", "**"]] {
+        let out = jarscope().args(args).arg(&p).output().expect("run");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.starts_with("error: "), "{err}");
+        assert!(err.contains("not a ZIP file"), "{err}");
+        assert!(!err.contains("panicked"), "{err}");
+    }
 }
 
 #[test]
@@ -769,4 +779,218 @@ fn jars_with_a_class_or_a_manifest_do_not_warn() {
             assert!(out.stderr.is_empty(), "{cmd} {jar:?}");
         }
     }
+}
+
+#[test]
+fn find_skips_random_jars_without_panicking() {
+    let dir = TempDir::new().expect("tempdir");
+    let good = make_jar(dir.path(), "good.jar", &[("a/B.class", class_bytes(0, 52))]);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..20 {
+        let bytes: Vec<u8> = (0..i * 211 + 1)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        std::fs::write(dir.path().join(format!("r{i:02}.jar")), bytes).expect("write");
+    }
+    for args in [&["find", "a.B"][..], &["find", "--nested", "a.B"]] {
+        let out = jarscope().args(args).arg(dir.path()).output().expect("run");
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{}\n", good.display())
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("panicked"), "{err}");
+        assert_eq!(err.matches("warning: ").count(), 20, "{err}");
+        assert_eq!(err.matches("not a valid JAR/ZIP file").count(), 20, "{err}");
+        assert!(err.contains("1 match in 21 jars, 20 skipped ("), "{err}");
+    }
+}
+
+fn assert_outputs(jar: &Path, cases: &[(&[&str], &str)]) {
+    for &(args, want) in cases {
+        let out = jarscope().args(args).arg(jar).output().expect("run");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+        assert!(err.is_empty(), "{args:?}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{args:?}");
+    }
+}
+
+fn info_without_manifest_text(entries: usize, classes: usize, bytes: usize) -> String {
+    let noun = if classes == 1 { "class" } else { "classes" };
+    format!(
+        "Manifest:      none\nEntries:       {entries} ({classes} {noun})\nCompressed:    {bytes} bytes\nUncompressed:  {bytes} bytes\n"
+    )
+}
+
+#[test]
+fn odd_class_names_are_listed_and_counted() {
+    use common::{RawEntry, RawZip, raw_zip};
+    let dir = TempDir::new().expect("tempdir");
+    let class = class_bytes(0, 52);
+    let entries = [
+        RawEntry::new("a.class", &class),
+        RawEntry::new("a/a.class", &class),
+        RawEntry {
+            utf8: true,
+            ..RawEntry::new("ä.class", &class)
+        },
+        RawEntry::new(b"caf\x82.class", &class),
+        RawEntry::new("a\\b.class", &class),
+    ];
+    let jar = dir.path().join("odd.jar");
+    std::fs::write(&jar, raw_zip(&entries, &RawZip::default())).expect("write");
+    assert_outputs(
+        &jar,
+        &[
+            (
+                &["list"],
+                "a.class\na\\b.class\ncafé.class\nä.class\na/a.class\n",
+            ),
+            (&["list", "--classes-only"], "a\na\\b\ncafé\nä\na.a\n"),
+            (
+                &["version"],
+                "Requires: Java 8 (major 52)\n\nClasses by Java version:\n  Java 8  5\n",
+            ),
+            (
+                &["info"],
+                &info_without_manifest_text(5, 5, 5 * class.len()),
+            ),
+        ],
+    );
+}
+
+// The longest name a ZIP header can hold (the JDK's `ZipFile` rejects it: its whole central
+// header must fit in 65,535 bytes); the entry after it must still be read right.
+#[test]
+fn name_of_65535_bytes() {
+    use common::{RawEntry, RawZip, raw_zip};
+    let dir = TempDir::new().expect("tempdir");
+    let simple = "x".repeat(65_535 - "p/.class".len());
+    let long = format!("p/{simple}.class");
+    assert_eq!(long.len(), 65_535);
+    let entries = [
+        RawEntry::new(&long, class_bytes(0, 52)),
+        RawEntry::new("q/Q.class", class_bytes(0, 55)),
+    ];
+    let jar = dir.path().join("long.jar");
+    std::fs::write(&jar, raw_zip(&entries, &RawZip::default())).expect("write");
+    assert_outputs(
+        &jar,
+        &[
+            (&["list"], &format!("{long}\nq/Q.class\n")),
+            (&["list", "--classes-only"], &format!("p.{simple}\nq.Q\n")),
+            (
+                &["version"],
+                "Requires: Java 11 (major 55)\n\nClasses by Java version:\n  Java 8   1\n  Java 11  1\n",
+            ),
+            (&["info"], &info_without_manifest_text(2, 2, 144)),
+        ],
+    );
+}
+
+// Only a trailing `/` makes a directory; external attributes are ignored, as by the JVM.
+#[test]
+fn directory_attribute_without_slash_is_a_class() {
+    use common::{RawEntry, RawZip, raw_zip};
+    let dir = TempDir::new().expect("tempdir");
+    let entries = [
+        RawEntry::new("a/A.class", class_bytes(0, 52)),
+        RawEntry::new("a/D.class", class_bytes(0, 55)),
+    ];
+    let mut bytes = raw_zip(&entries, &RawZip::default());
+    let central: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == b"PK\x01\x02")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(central.len(), 2);
+    // Unix mode 040755 in the high half, the MS-DOS directory bit in the low one.
+    bytes[central[1] + 38..central[1] + 42].copy_from_slice(&0x41ED_0010u32.to_le_bytes());
+    let jar = dir.path().join("dirbit.jar");
+    std::fs::write(&jar, bytes).expect("write");
+    assert_outputs(
+        &jar,
+        &[
+            (&["list"], "a/A.class\na/D.class\n"),
+            (&["list", "--classes-only"], "a.A\na.D\n"),
+            (
+                &["version"],
+                "Requires: Java 11 (major 55)\n\nClasses by Java version:\n  Java 8   1\n  Java 11  1\n",
+            ),
+            (&["info"], &info_without_manifest_text(2, 2, 144)),
+        ],
+    );
+}
+
+#[test]
+fn entries_sharing_one_local_header() {
+    use common::{RawEntry, RawZip, raw_zip};
+    let dir = TempDir::new().expect("tempdir");
+    let class = class_bytes(0, 52);
+    let entries = [
+        RawEntry::new("a/A.class", &class),
+        RawEntry::new("b/B.class", &class),
+        RawEntry::new("c/C.class", &class),
+    ];
+    let mut bytes = raw_zip(&entries, &RawZip::default());
+    let central: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == b"PK\x01\x02")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(central.len(), 3);
+    for &at in &central[1..] {
+        bytes[at + 42..at + 46].copy_from_slice(&0u32.to_le_bytes());
+    }
+    let jar = dir.path().join("overlap.jar");
+    std::fs::write(&jar, bytes).expect("write");
+    assert_outputs(
+        &jar,
+        &[
+            (&["list"], "a/A.class\nb/B.class\nc/C.class\n"),
+            (&["list", "--classes-only"], "a.A\nb.B\nc.C\n"),
+            (
+                &["version"],
+                "Requires: Java 8 (major 52)\n\nClasses by Java version:\n  Java 8  3\n",
+            ),
+            (
+                &["info"],
+                &info_without_manifest_text(3, 3, 3 * class.len()),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn archive_comment_of_65535_bytes() {
+    use common::{RawEntry, RawZip, raw_zip};
+    let dir = TempDir::new().expect("tempdir");
+    let opts = RawZip {
+        comment: vec![b'#'; 65_535],
+        ..RawZip::default()
+    };
+    let entries = [RawEntry::new("a/A.class", class_bytes(0, 61))];
+    let jar = dir.path().join("comment.jar");
+    std::fs::write(&jar, raw_zip(&entries, &opts)).expect("write");
+    assert_outputs(
+        &jar,
+        &[
+            (&["list"], "a/A.class\n"),
+            (&["list", "--classes-only"], "a.A\n"),
+            (
+                &["version"],
+                "Requires: Java 17 (major 61)\n\nClasses by Java version:\n  Java 17  1\n",
+            ),
+            (&["info"], &info_without_manifest_text(1, 1, 72)),
+        ],
+    );
 }
