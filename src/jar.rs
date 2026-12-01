@@ -72,6 +72,7 @@ pub struct JarReport {
     pub module_info: Vec<(String, u16)>,
     pub invalid: Vec<(String, String)>,
     pub manifest: Option<Manifest>,
+    pub warnings: Vec<String>,
 }
 
 impl JarReport {
@@ -88,6 +89,7 @@ pub struct JarInfo {
     pub classes: u64,
     pub size: u64,
     pub compressed_size: u64,
+    pub warnings: Vec<String>,
 }
 
 // One arena instead of a `String` per name: ~70 bytes per entry on huge JARs.
@@ -133,8 +135,23 @@ pub(crate) fn invalid_jar(path: &Path) -> String {
 }
 
 fn open_file(path: &Path) -> anyhow::Result<File> {
-    File::open(path).with_context(|| format!("cannot open {}", path.display()))
+    let context = || format!("cannot open {}", path.display());
+    let file = File::open(path).with_context(context)?;
+    // Opening a directory succeeds on Unix; only the first read fails (EISDIR).
+    if file.metadata().with_context(context)?.is_dir() {
+        anyhow::bail!("cannot open {}: is a directory", path.display());
+    }
+    Ok(file)
 }
+
+fn manifest_or_warn(result: anyhow::Result<Manifest>, warnings: &mut Vec<String>) -> Manifest {
+    result.unwrap_or_else(|e| {
+        warnings.push(format!("cannot read {MANIFEST_NAME}: {e:#}"));
+        Manifest::default()
+    })
+}
+
+const NO_CLASSES_NO_MANIFEST: &str = "no classes and no manifest, probably not a JAR";
 
 pub(crate) fn open_cdir(path: &Path) -> anyhow::Result<CentralDirectory<BufReader<File>>> {
     CentralDirectory::new(BufReader::new(open_file(path)?)).with_context(|| invalid_jar(path))
@@ -158,9 +175,13 @@ pub fn read_info(path: &Path) -> anyhow::Result<JarInfo> {
         }
     }
     if let Some(entry) = manifest {
-        let m = read_manifest_entry(&mut cd.into_inner(), &entry);
+        let result = read_manifest_entry(&mut cd.into_inner(), &entry);
+        let m = manifest_or_warn(result, &mut info.warnings);
         info.multi_release = m.is_multi_release();
         info.manifest = Some(m);
+    }
+    if info.classes == 0 && info.manifest.is_none() {
+        info.warnings.push(NO_CLASSES_NO_MANIFEST.to_string());
     }
     Ok(info)
 }
@@ -185,12 +206,14 @@ pub fn scan_jar(path: &Path) -> anyhow::Result<JarReport> {
     let mut report = JarReport::default();
     let mut multi_release = None;
     let mut manifest_entry = None;
+    let mut has_class = false;
     let mut prefix = [0u8; HEADER_LEN];
     while let Some(entry) = cd.next_entry().with_context(|| invalid_jar(path))? {
         if entry.name == MANIFEST_NAME && multi_release.is_none() {
             manifest_entry = Some(entry.to_info());
             continue;
         }
+        has_class |= !entry.is_dir() && entry.name.ends_with(".class");
         let kind = classify(entry.name, entry.is_dir());
         match kind {
             EntryKind::Other => continue,
@@ -198,7 +221,8 @@ pub fn scan_jar(path: &Path) -> anyhow::Result<JarReport> {
                 let counted = match multi_release {
                     Some(mr) => mr,
                     None => {
-                        report.manifest = look_ahead_manifest(path, &mut reader)?;
+                        report.manifest =
+                            look_ahead_manifest(path, &mut reader, &mut report.warnings)?;
                         let mr = report
                             .manifest
                             .as_ref()
@@ -256,11 +280,15 @@ pub fn scan_jar(path: &Path) -> anyhow::Result<JarReport> {
         Some(mr) => report.multi_release = mr,
         None => {
             if let Some(entry) = manifest_entry {
-                let m = read_manifest_entry(reader.get_mut(), &entry);
+                let result = read_manifest_entry(reader.get_mut(), &entry);
+                let m = manifest_or_warn(result, &mut report.warnings);
                 report.multi_release = m.is_multi_release();
                 report.manifest = Some(m);
             }
         }
+    }
+    if !has_class && report.manifest.is_none() {
+        report.warnings.push(NO_CLASSES_NO_MANIFEST.to_string());
     }
     Ok(report)
 }
@@ -270,6 +298,7 @@ pub fn scan_jar(path: &Path) -> anyhow::Result<JarReport> {
 fn look_ahead_manifest<R: BufRead + Seek>(
     path: &Path,
     reader: &mut EntryReader<R>,
+    warnings: &mut Vec<String>,
 ) -> anyhow::Result<Option<Manifest>> {
     let mut last = None;
     {
@@ -280,12 +309,18 @@ fn look_ahead_manifest<R: BufRead + Seek>(
             }
         }
     }
-    Ok(last.map(|entry| read_manifest_entry(reader.get_mut(), &entry)))
+    Ok(last.map(|entry| {
+        let result = read_manifest_entry(reader.get_mut(), &entry);
+        manifest_or_warn(result, warnings)
+    }))
 }
 
 // `parse_manifest` reads only the main section, up to the first empty line. Signed JARs add a
 // section per file after it (884 KB on bcprov), so keeping it would cost ~3 MiB for nothing.
-fn read_manifest_entry<R: Read + Seek>(reader: &mut R, entry: &EntryInfo) -> Manifest {
+fn read_manifest_entry<R: Read + Seek>(
+    reader: &mut R,
+    entry: &EntryInfo,
+) -> anyhow::Result<Manifest> {
     let mut bytes = Vec::new();
     let mut scanned = 0;
     let done = |kept: &[u8]| {
@@ -293,13 +328,9 @@ fn read_manifest_entry<R: Read + Seek>(reader: &mut R, entry: &EntryInfo) -> Man
         scanned = kept.len();
         found
     };
-    match read_entry_until(reader, entry, MANIFEST_LIMIT, &mut bytes, done) {
-        Ok(()) => {
-            bytes.truncate(MANIFEST_LIMIT as usize);
-            parse_manifest(&bytes)
-        }
-        Err(_) => Manifest::default(),
-    }
+    read_entry_until(reader, entry, MANIFEST_LIMIT, &mut bytes, done)?;
+    bytes.truncate(MANIFEST_LIMIT as usize);
+    Ok(parse_manifest(&bytes))
 }
 
 // An empty line as `parse_manifest` sees it: a line break at the very start, or two breaks in

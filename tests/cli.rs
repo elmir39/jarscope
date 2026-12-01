@@ -3,7 +3,10 @@ mod common;
 use std::path::Path;
 
 use assert_cmd::Command;
-use common::{class_bytes, make_jar, make_jar_with_duplicate, make_jar_with_manifest};
+use common::{
+    class_bytes, make_jar, make_jar_with_duplicate, make_jar_with_manifest, manifest_bytes,
+    stored_jar_bytes,
+};
 use tempfile::TempDir;
 
 fn jarscope() -> Command {
@@ -62,7 +65,33 @@ fn non_zip_file() {
     let dir = TempDir::new().expect("tempdir");
     let p = dir.path().join("x.jar");
     std::fs::write(&p, b"this is not a zip file at all").expect("write");
-    assert_error(&p, None);
+    assert_error(&p, Some("not a ZIP file"));
+}
+
+#[test]
+fn random_bytes_are_not_a_zip_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let p = dir.path().join("r.jar");
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let bytes: Vec<u8> = (0..4096)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    std::fs::write(&p, bytes).expect("write");
+    assert_error(&p, Some("not a ZIP file"));
+}
+
+#[test]
+fn directory_is_an_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let p = dir.path().join("dir.jar");
+    std::fs::create_dir(&p).expect("mkdir");
+    assert_error(&p, Some("cannot open"));
+    assert_error(&p, Some("is a directory"));
 }
 
 #[test]
@@ -70,7 +99,7 @@ fn empty_file() {
     let dir = TempDir::new().expect("tempdir");
     let p = dir.path().join("e.jar");
     std::fs::write(&p, b"").expect("write");
-    assert_error(&p, None);
+    assert_error(&p, Some("file is empty"));
 }
 
 #[test]
@@ -86,7 +115,7 @@ fn truncated_jar() {
     );
     let bytes = std::fs::read(&jar).expect("read");
     std::fs::write(&jar, &bytes[..bytes.len() / 2]).expect("write");
-    assert_error(&jar, None);
+    assert_error(&jar, Some("truncated"));
 }
 
 #[test]
@@ -643,4 +672,101 @@ fn find_closed_stdout_and_stderr_do_not_panic() {
     let status = child.wait().expect("wait");
     assert_ne!(status.code(), Some(101));
     assert!(status.code().is_some());
+}
+
+#[test]
+fn find_warns_for_an_empty_file_and_walks_into_a_directory() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("e.jar"), b"").expect("write");
+    std::fs::create_dir(dir.path().join("d.jar")).expect("mkdir");
+    let out = jarscope()
+        .args(["find", "com.A"])
+        .arg(dir.path())
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.matches("warning: ").count(), 1, "{err}");
+    assert!(err.contains("file is empty"), "{err}");
+    assert!(err.contains("e.jar"), "{err}");
+    assert!(err.contains("0 matches in 1 jar,"), "{err}");
+    assert!(err.contains(", 1 skipped ("), "{err}");
+}
+
+#[test]
+fn unreadable_manifest_warns_and_exits_0() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut bytes = stored_jar_bytes(&[
+        (
+            "META-INF/MANIFEST.MF",
+            manifest_bytes(&[("Main-Class", "a.B")]),
+        ),
+        ("a/B.class", class_bytes(0, 52)),
+    ]);
+    let central = bytes
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central header");
+    bytes[central + 16] ^= 1;
+    let jar = dir.path().join("bad.jar");
+    std::fs::write(&jar, bytes).expect("write");
+    for cmd in ["version", "info"] {
+        let out = jarscope().arg(cmd).arg(&jar).output().expect("run");
+        assert_eq!(out.status.code(), Some(0), "{cmd}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let want = format!(
+            "warning: {}: cannot read META-INF/MANIFEST.MF:",
+            jar.display()
+        );
+        assert!(err.starts_with(&want), "{cmd}: {err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+    }
+}
+
+#[test]
+fn no_classes_and_no_manifest_warns_in_version_and_info_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let empty = make_jar(dir.path(), "e.jar", &[]);
+    let text = make_jar(dir.path(), "t.jar", &[("a.txt", b"hi".to_vec())]);
+    for jar in [&empty, &text] {
+        for cmd in ["version", "info"] {
+            let out = jarscope().arg(cmd).arg(jar).output().expect("run");
+            assert_eq!(out.status.code(), Some(0), "{cmd}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                format!(
+                    "warning: {}: no classes and no manifest, probably not a JAR\n",
+                    jar.display()
+                )
+            );
+        }
+        let out = jarscope().arg("list").arg(jar).output().expect("run");
+        assert!(out.stderr.is_empty());
+    }
+    let out = jarscope()
+        .args(["find", "com.A"])
+        .arg(dir.path())
+        .output()
+        .expect("run");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning"));
+}
+
+#[test]
+fn jars_with_a_class_or_a_manifest_do_not_warn() {
+    let dir = TempDir::new().expect("tempdir");
+    let manifest_only = make_jar_with_manifest(dir.path(), "m.jar", &[("Main-Class", "a.B")], &[]);
+    let class_only = make_jar(dir.path(), "c.jar", &[("A.class", class_bytes(0, 52))]);
+    let invalid_class = make_jar(dir.path(), "i.jar", &[("A.class", vec![0u8; 16])]);
+    let versioned_only = make_jar(
+        dir.path(),
+        "v.jar",
+        &[("META-INF/versions/8/X.class", class_bytes(0, 52))],
+    );
+    for jar in [manifest_only, class_only, invalid_class, versioned_only] {
+        for cmd in ["version", "info"] {
+            let out = jarscope().arg(cmd).arg(&jar).output().expect("run");
+            assert_eq!(out.status.code(), Some(0), "{cmd} {jar:?}");
+            assert!(out.stderr.is_empty(), "{cmd} {jar:?}");
+        }
+    }
 }

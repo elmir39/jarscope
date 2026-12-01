@@ -52,6 +52,11 @@ fn manifest_with(attrs: &[(&str, &str)]) -> Manifest {
     jarscope::manifest::parse_manifest(&manifest_bytes(attrs))
 }
 
+fn assert_one_manifest_warning(warnings: &[String]) {
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("META-INF/MANIFEST.MF"), "{warnings:?}");
+}
+
 #[test]
 fn names_in_archive_order() {
     let dir = TempDir::new().expect("tempdir");
@@ -72,7 +77,13 @@ fn names_in_archive_order() {
 
     let empty = make_jar(dir.path(), "e.jar", &[]);
     assert!(names(&empty).is_empty());
-    assert_eq!(info(&empty), JarInfo::default());
+    assert_eq!(
+        info(&empty),
+        JarInfo {
+            warnings: vec!["no classes and no manifest, probably not a JAR".to_string()],
+            ..JarInfo::default()
+        }
+    );
 }
 
 #[test]
@@ -291,6 +302,11 @@ fn manifest_with_broken_local_header_is_empty() {
     assert_eq!(r.manifest, Some(Manifest::default()));
     assert!(!r.multi_release);
     assert_eq!((r.entries, r.classes), (2, 1));
+    assert_one_manifest_warning(&r.warnings);
+    let scanned = scan_jar(&jar).expect("scan");
+    assert_eq!(scanned.manifest, Some(Manifest::default()));
+    assert!(!scanned.multi_release);
+    assert_one_manifest_warning(&scanned.warnings);
 }
 
 // Signed JARs list every file after the main section; only the main section is parsed.
@@ -346,10 +362,11 @@ fn manifest_with_a_wrong_crc_is_empty() {
     let r = info(&jar);
     assert_eq!(r.manifest, Some(Manifest::default()));
     assert!(!r.multi_release);
-    assert_eq!(
-        scan_jar(&jar).expect("scan").manifest,
-        Some(Manifest::default())
-    );
+    assert_one_manifest_warning(&r.warnings);
+    let scanned = scan_jar(&jar).expect("scan");
+    assert_eq!(scanned.manifest, Some(Manifest::default()));
+    assert!(!scanned.multi_release);
+    assert_one_manifest_warning(&scanned.warnings);
 }
 
 #[test]

@@ -76,6 +76,12 @@ fn stderr_line(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
 }
 
+fn warn_all(path: &std::path::Path, warnings: &[String]) {
+    for w in warnings {
+        stderr_line(&format!("warning: {}: {w}", path.display()));
+    }
+}
+
 fn fail(err: &anyhow::Error) -> ExitCode {
     stderr_line(&format!("error: {err:#}"));
     ExitCode::from(2)
@@ -85,7 +91,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Version { jar } => match scan_jar(&jar) {
-            Ok(report) => write_stdout(&render_version(&report), ExitCode::SUCCESS),
+            Ok(report) => {
+                let code = write_stdout(&render_version(&report), ExitCode::SUCCESS);
+                warn_all(&jar, &report.warnings);
+                code
+            }
             Err(err) => fail(&err),
         },
         Command::List { jar, classes_only } => match read_names(&jar) {
@@ -97,7 +107,11 @@ fn main() -> ExitCode {
             Err(err) => fail(&err),
         },
         Command::Info { jar } => match read_info(&jar) {
-            Ok(info) => write_stdout(&render_info(&info), ExitCode::SUCCESS),
+            Ok(info) => {
+                let code = write_stdout(&render_info(&info), ExitCode::SUCCESS);
+                warn_all(&jar, &info.warnings);
+                code
+            }
             Err(err) => fail(&err),
         },
         Command::Find { class, dir, nested } => {

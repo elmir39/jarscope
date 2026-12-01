@@ -749,13 +749,21 @@ fn garbage_inputs_are_errors() {
         })
         .collect();
     let text = "just some text, not a jar\n".repeat(200).into_bytes();
-    for bytes in [random, text, Vec::new(), b"PK\x05\x06".to_vec()] {
+    for (bytes, needle) in [
+        (random, "not a ZIP file"),
+        (text, "not a ZIP file"),
+        (Vec::new(), "file is empty"),
+        (b"PK\x05\x06".to_vec(), "not a ZIP file"),
+    ] {
         assert!(
-            read_err(&bytes).contains("no end of central directory record found"),
-            "{} bytes",
-            bytes.len()
+            read_err(&bytes).contains(needle),
+            "{} bytes: {}",
+            bytes.len(),
+            read_err(&bytes)
         );
     }
+    let cut = b"PK\x03\x04some entry data, no central directory".to_vec();
+    assert!(read_err(&cut).contains("truncated"), "{}", read_err(&cut));
 }
 
 fn infos(bytes: &[u8]) -> Vec<EntryInfo> {

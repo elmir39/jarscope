@@ -10,7 +10,7 @@ use common::{
 };
 use jarscope::cdir::CentralDirectory;
 use jarscope::jar::{JarReport, read_info, scan_jar};
-use jarscope::manifest::parse_manifest;
+use jarscope::manifest::{Manifest, parse_manifest};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -632,4 +632,32 @@ fn data_descriptors_give_the_right_versions() {
     assert_eq!(r.base, counts(&[(52, 1), (55, 1), (65, 1)]));
     assert_eq!(r.versioned, versioned(&[(17, 61, 1)]));
     assert!(r.invalid.is_empty(), "{:?}", r.invalid);
+}
+
+#[test]
+fn look_ahead_manifest_with_a_wrong_crc_warns_once() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut bytes = stored_jar_bytes(&[
+        ("META-INF/versions/11/a/B.class", class_bytes(0, 55)),
+        ("META-INF/MANIFEST.MF", manifest_bytes(MR)),
+    ]);
+    let central = bytes
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central header");
+    let manifest = bytes[central..]
+        .windows(20)
+        .position(|w| w == b"META-INF/MANIFEST.MF")
+        .expect("manifest record")
+        + central
+        - 46;
+    bytes[manifest + 16] ^= 1;
+    let jar = dir.path().join("bad.jar");
+    std::fs::write(&jar, bytes).expect("write");
+    let r = scan(&jar);
+    assert_eq!(r.manifest, Some(Manifest::default()));
+    assert!(!r.multi_release);
+    assert_eq!(r.ignored_versioned, 1);
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("META-INF/MANIFEST.MF"));
 }

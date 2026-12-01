@@ -555,7 +555,29 @@ fn find_eocd<R: Read + Seek>(
             break;
         }
     }
-    bail!("no end of central directory record found")
+    if file_len == 0 {
+        bail!("file is empty");
+    }
+    let mut magic = [0u8; 4];
+    reader.seek(SeekFrom::Start(0))?;
+    let n = read_up_to(reader, &mut magic)?;
+    if magic[..n] == LOCAL_SIG {
+        bail!("truncated (no end of central directory record)");
+    }
+    bail!("not a ZIP file (no end of central directory record)")
+}
+
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match reader.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 fn last_eocd(buf: &[u8]) -> Option<(usize, [u8; EOCD_LEN])> {
