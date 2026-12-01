@@ -146,3 +146,20 @@ Uncompressed:   2.1 KB (2,116 bytes)
 "
     );
 }
+
+#[test]
+fn version_json_on_every_fixture() {
+    for (name, major) in [
+        ("release8.jar", 52),
+        ("release17.jar", 61),
+        ("release21.jar", 65),
+        ("release25.jar", 69),
+        ("preview25.jar", 69),
+        ("multi-release.jar", 52),
+    ] {
+        let doc: serde_json::Value =
+            serde_json::from_str(&run(&["version", "--json"], name)).expect(name);
+        assert_eq!(doc["requires"]["major"], major, "{name}");
+        assert_eq!(doc["warnings"], serde_json::json!([]), "{name}");
+    }
+}

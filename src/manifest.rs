@@ -11,6 +11,12 @@ impl Manifest {
             .map(|(_, v)| v.as_str())
     }
 
+    pub fn attributes(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.attributes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     // Not trimmed on purpose: the JVM treats "true " as false.
     pub fn is_multi_release(&self) -> bool {
         self.get("Multi-Release")

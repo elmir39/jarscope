@@ -994,3 +994,136 @@ fn archive_comment_of_65535_bytes() {
         ],
     );
 }
+
+fn json_jar(dir: &Path) -> std::path::PathBuf {
+    make_jar_with_manifest(
+        dir,
+        "j.jar",
+        &[("Multi-Release", "true"), ("Created-By", "t")],
+        &[
+            ("com/A.class", class_bytes(0, 52)),
+            ("com/P.class", class_bytes(0xFFFF, 61)),
+            ("com/Broken.class", vec![0u8; 16]),
+            ("META-INF/versions/21/com/B.class", class_bytes(0, 65)),
+            ("META-INF/versions/9/module-info.class", class_bytes(0, 53)),
+        ],
+    )
+}
+
+fn json_of(args: &[&std::ffi::OsStr]) -> serde_json::Value {
+    let out = jarscope().args(args).output().expect("run");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.ends_with(b"}\n"));
+    serde_json::from_slice(&out.stdout).expect("json")
+}
+
+#[test]
+fn version_json_has_every_field() {
+    let dir = TempDir::new().expect("tempdir");
+    let jar = json_jar(dir.path());
+    let v = json_of(&["version".as_ref(), jar.as_os_str(), "--json".as_ref()]);
+    assert_eq!(v["path"], jar.display().to_string());
+    assert_eq!(
+        v["requires"],
+        serde_json::json!({"major": 61, "java": "17"})
+    );
+    assert_eq!(
+        v["classes"],
+        serde_json::json!([
+            {"major": 52, "java": "8", "count": 1},
+            {"major": 61, "java": "17", "count": 1}
+        ])
+    );
+    assert_eq!(v["multi_release"], true);
+    assert_eq!(
+        v["versioned"],
+        serde_json::json!([{"release": 21, "classes": [{"major": 65, "java": "21", "count": 1}]}])
+    );
+    assert_eq!(v["ignored_versioned"], 0);
+    assert_eq!(
+        v["module_info"],
+        serde_json::json!([{"path": "META-INF/versions/9/module-info.class", "major": 53, "java": "9"}])
+    );
+    assert_eq!(
+        v["preview"],
+        serde_json::json!([{"path": "com/P.class", "major": 61, "java": "17"}])
+    );
+    assert_eq!(v["invalid"][0]["path"], "com/Broken.class");
+    assert!(v["invalid"][0]["error"].is_string());
+    assert_eq!(v["warnings"], serde_json::json!([]));
+}
+
+#[test]
+fn info_json_has_every_field() {
+    let dir = TempDir::new().expect("tempdir");
+    let jar = json_jar(dir.path());
+    let v = json_of(&["--json".as_ref(), "info".as_ref(), jar.as_os_str()]);
+    let raw = jarscope()
+        .args(["info", "--json"])
+        .arg(&jar)
+        .output()
+        .expect("run");
+    let raw = String::from_utf8(raw.stdout).expect("utf-8");
+    let pos = |k: &str| raw.find(k).expect(k);
+    assert!(pos("\"Manifest-Version\"") < pos("\"Multi-Release\""));
+    assert!(pos("\"Multi-Release\"") < pos("\"Created-By\""));
+    assert_eq!(v["path"], jar.display().to_string());
+    let manifest = v["manifest"].as_object().expect("manifest");
+    assert_eq!(manifest.len(), 3);
+    assert_eq!(manifest["Created-By"], "t");
+    assert_eq!(v["multi_release"], true);
+    assert_eq!(v["entries"], 6);
+    assert_eq!(v["classes"], 5);
+    assert!(v["compressed_size"].is_u64());
+    assert!(v["uncompressed_size"].as_u64() > Some(0));
+    assert_eq!(v["warnings"], serde_json::json!([]));
+}
+
+#[test]
+fn json_errors_leave_stdout_empty() {
+    let dir = TempDir::new().expect("tempdir");
+    let junk = dir.path().join("junk.jar");
+    std::fs::write(&junk, b"not a zip at all").expect("write");
+    for path in [dir.path().join("missing.jar"), junk] {
+        for cmd in ["version", "info"] {
+            let out = jarscope()
+                .arg(cmd)
+                .arg(&path)
+                .arg("--json")
+                .output()
+                .expect("run");
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
+        }
+    }
+}
+
+#[test]
+fn json_into_closed_stdout_does_not_panic() {
+    use std::process::{Command as Std, Stdio};
+    let dir = TempDir::new().expect("tempdir");
+    let jar = json_jar(dir.path());
+    for cmd in ["version", "info"] {
+        let mut child = Std::new(assert_cmd::cargo::cargo_bin("jarscope"))
+            .args([cmd, "--json"])
+            .arg(&jar)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait");
+        assert_ne!(out.status.code(), Some(101));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+    }
+}
+
+#[test]
+fn help_shows_json_flag() {
+    for args in [&["--help"][..], &["version", "--help"]] {
+        let out = jarscope().args(args).output().expect("run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("--json"), "{text}");
+    }
+}

@@ -6,6 +6,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use jarscope::find::{Query, find};
 use jarscope::jar::{read_info, read_names, scan_jar};
+use jarscope::json::{write_info, write_version};
 use jarscope::render::{
     render_find, render_find_summary, render_info, render_list, render_version,
 };
@@ -13,6 +14,8 @@ use jarscope::render::{
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    #[arg(long, global = true, help = "Print JSON instead of text")]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -71,6 +74,16 @@ fn stdout_result(result: io::Result<()>, success: ExitCode) -> ExitCode {
     }
 }
 
+fn write_json(
+    write: impl FnOnce(&mut BufWriter<io::StdoutLock<'static>>) -> io::Result<()>,
+) -> ExitCode {
+    let mut out = BufWriter::new(io::stdout().lock());
+    stdout_result(
+        write(&mut out).and_then(|()| out.flush()),
+        ExitCode::SUCCESS,
+    )
+}
+
 // eprintln! panics when stderr is closed; find can emit hundreds of lines.
 fn stderr_line(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
@@ -89,10 +102,15 @@ fn fail(err: &anyhow::Error) -> ExitCode {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json = cli.json;
     match cli.command {
         Command::Version { jar } => match scan_jar(&jar) {
             Ok(report) => {
-                let code = write_stdout(&render_version(&report), ExitCode::SUCCESS);
+                let code = if json {
+                    write_json(|out| write_version(out, &jar, &report))
+                } else {
+                    write_stdout(&render_version(&report), ExitCode::SUCCESS)
+                };
                 warn_all(&jar, &report.warnings);
                 code
             }
@@ -108,7 +126,11 @@ fn main() -> ExitCode {
         },
         Command::Info { jar } => match read_info(&jar) {
             Ok(info) => {
-                let code = write_stdout(&render_info(&info), ExitCode::SUCCESS);
+                let code = if json {
+                    write_json(|out| write_info(out, &jar, &info))
+                } else {
+                    write_stdout(&render_info(&info), ExitCode::SUCCESS)
+                };
                 warn_all(&jar, &info.warnings);
                 code
             }
