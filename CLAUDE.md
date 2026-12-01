@@ -14,3 +14,5 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `find` never reads the manifest: `META-INF/versions/N/` classes match regardless of `Multi-Release`.
 - `PathBuf` ordering is component-wise; sort paths bytewise with `as_encoded_bytes()` to match `LC_ALL=C sort`.
 - macOS malloc serves blocks of ≤ 256 bytes per thread and size class; in folder scans avoid new small per-JAR allocations (see `cdir::SCRATCH_CAPACITY`).
+- `--json` changes only stdout; stderr (errors, warnings, `find`'s summary) and exit codes are the same in both modes.
+- JSON shapes live in `json.rs` (view structs / manual `Serialize`); never derive `Serialize` on report types, so internals can change without changing the JSON.
