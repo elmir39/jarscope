@@ -1343,3 +1343,253 @@ fn list_and_find_json_into_closed_stdout_do_not_panic() {
         assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
     }
 }
+
+mod mods_cli {
+    use super::*;
+    use std::process::{Command as Std, Stdio};
+
+    const FABRIC: &str = r#"{"id": "fab", "version": "1.0", "depends": {"minecraft": "1.21.1"}}"#;
+    const QUILT: &str = r#"{"quilt_loader": {"id": "qui", "version": "2.0", "depends": [{"id": "minecraft", "versions": "1.21.1"}]}}"#;
+    const FORGE: &str = "[[mods]]\nmodId = \"frg\"\nversion = \"4.0\"\n\
+        [[dependencies.frg]]\nmodId = \"minecraft\"\nversionRange = \"[1.21.1]\"\n";
+    const NEOFORGE: &str = "[[mods]]\nmodId = \"neo\"\nversion = \"3.0\"\n";
+    const MCMOD: &str = r#"[{"modid": "old", "version": "5.0", "mcversion": "1.12.2"}]"#;
+
+    fn mod_jar(dir: &Path, name: &str, file: &str, text: &str, major: u16) {
+        make_jar(
+            dir,
+            name,
+            &[(file, text.into()), ("a/A.class", class_bytes(0, major))],
+        );
+    }
+
+    fn mixed() -> TempDir {
+        let dir = TempDir::new().expect("tempdir");
+        let d = dir.path();
+        mod_jar(d, "fab.jar", "fabric.mod.json", FABRIC, 65);
+        mod_jar(d, "qui.jar", "quilt.mod.json", QUILT, 65);
+        mod_jar(d, "frg.jar", "META-INF/mods.toml", FORGE, 65);
+        mod_jar(d, "neo.jar", "META-INF/neoforge.mods.toml", NEOFORGE, 65);
+        mod_jar(d, "old.jar", "mcmod.info", MCMOD, 52);
+        dir
+    }
+
+    fn run(args: &[&str], dir: &Path) -> std::process::Output {
+        jarscope().args(args).arg(dir).output().expect("run")
+    }
+
+    fn strip_time(s: &str) -> String {
+        s.lines()
+            .map(|l| {
+                l.rsplit_once(" (")
+                    .filter(|_| l.contains(" in "))
+                    .map_or(l, |x| x.0)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn one_row_per_loader() {
+        let dir = mixed();
+        let out = run(&["mods"], dir.path());
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            rows[0],
+            [
+                "LOADER",
+                "MOD",
+                "ID",
+                "VERSION",
+                "MINECRAFT",
+                "JAVA",
+                "FILE"
+            ]
+        );
+        let want = [
+            ["fabric", "fab", "1.0", "1.21.1", "21", "fab.jar"],
+            ["forge", "frg", "4.0", "[1.21.1]", "21", "frg.jar"],
+            ["neoforge", "neo", "3.0", "-", "21", "neo.jar"],
+            ["forge", "old", "5.0", "1.12.2", "8", "old.jar"],
+            ["quilt", "qui", "2.0", "1.21.1", "21", "qui.jar"],
+        ];
+        assert_eq!(rows.len(), 6, "{text}");
+        for (row, want) in rows[1..].iter().zip(want) {
+            assert_eq!(row.as_slice(), want, "{text}");
+        }
+        assert!(text.lines().all(|l| l == l.trim_end()));
+    }
+
+    #[test]
+    fn json_matches_text() {
+        let dir = mixed();
+        let text = run(&["mods"], dir.path());
+        let json = run(&["mods", "--json"], dir.path());
+        assert_eq!(json.status.code(), Some(0));
+        assert_eq!(
+            strip_time(&String::from_utf8_lossy(&text.stderr)),
+            strip_time(&String::from_utf8_lossy(&json.stderr))
+        );
+        let v: serde_json::Value = serde_json::from_slice(&json.stdout).expect("json");
+        assert_eq!(v["path"], dir.path().display().to_string());
+        assert_eq!(v["skipped"], 0);
+        let jars = v["jars"].as_array().expect("jars");
+        let ids: Vec<&str> = jars
+            .iter()
+            .map(|j| j["mods"][0]["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(ids, ["fab", "frg", "neo", "old", "qui"]);
+        let text = String::from_utf8_lossy(&text.stdout);
+        for (j, line) in jars.iter().zip(text.lines().skip(1)) {
+            let name = Path::new(j["path"].as_str().expect("path"))
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(line.ends_with(&name), "{line}");
+        }
+        let fab = &jars[0];
+        assert_eq!(fab["loader"], "fabric");
+        assert_eq!(fab["metadata"], "fabric.mod.json");
+        assert_eq!(fab["loaders"], serde_json::json!(["fabric"]));
+        assert_eq!(
+            fab["requires"],
+            serde_json::json!({"major": 65, "java": "21"})
+        );
+        assert_eq!(fab["mods"][0]["version"], "1.0");
+        assert_eq!(fab["mods"][0]["minecraft"], "1.21.1");
+        assert!(fab["mods"][0]["java"].is_null());
+        assert_eq!(fab["mods"][0]["provides"], serde_json::json!([]));
+        assert!(v["warnings"].is_array());
+    }
+
+    #[test]
+    fn duplicates_and_folder_warnings() {
+        let dir = TempDir::new().expect("tempdir");
+        let d = dir.path();
+        let sodium = |v: &str| {
+            format!(r#"{{"id": "sodium", "version": "{v}", "depends": {{"minecraft": "1.21.1"}}}}"#)
+        };
+        mod_jar(d, "sodium-0.5.jar", "fabric.mod.json", &sodium("0.5"), 65);
+        mod_jar(d, "sodium-0.6.jar", "fabric.mod.json", &sodium("0.6"), 65);
+        mod_jar(
+            d,
+            "other.jar",
+            "fabric.mod.json",
+            r#"{"id": "other", "depends": {"minecraft": "1.21.1"}}"#,
+            65,
+        );
+        mod_jar(
+            d,
+            "oldmc.jar",
+            "fabric.mod.json",
+            r#"{"id": "oldmc", "depends": {"minecraft": "1.20.1"}}"#,
+            65,
+        );
+        mod_jar(
+            d,
+            "newjava.jar",
+            "fabric.mod.json",
+            r#"{"id": "newjava", "depends": {"minecraft": "1.21.1"}}"#,
+            69,
+        );
+        mod_jar(d, "forge.jar", "META-INF/mods.toml", FORGE, 65);
+        let out = run(&["mods"], d);
+        assert_eq!(out.status.code(), Some(0));
+        let err = String::from_utf8_lossy(&out.stderr);
+        for w in [
+            "warning: 2 jars provide mod id \"sodium\": sodium-0.5.jar, sodium-0.6.jar\n",
+            "warning: forge.jar is a forge mod, most mods here are fabric\n",
+            "warning: oldmc.jar is for Minecraft 1.20.1, most mods here are for 1.21.1\n",
+            "warning: newjava.jar needs Java 25, most mods here need Java 21\n",
+        ] {
+            assert_eq!(err.matches(w).count(), 1, "{w}{err}");
+        }
+        assert!(
+            err.contains("6 mods in 6 jars: fabric, Minecraft 1.21.1, Java 21 ("),
+            "{err}"
+        );
+        let json = run(&["mods", "--json"], d);
+        let v: serde_json::Value = serde_json::from_slice(&json.stdout).expect("json");
+        let warnings = v["warnings"].as_array().expect("warnings");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w == "2 jars provide mod id \"sodium\": sodium-0.5.jar, sodium-0.6.jar"),
+            "{warnings:?}"
+        );
+        assert_eq!(v["loader"], "fabric");
+        assert_eq!(v["minecraft"], "1.21.1");
+        assert_eq!(v["java"], serde_json::json!({"major": 65, "java": "21"}));
+    }
+
+    #[test]
+    fn errors_and_edge_cases() {
+        let dir = TempDir::new().expect("tempdir");
+        let txt = dir.path().join("x.txt");
+        std::fs::write(&txt, b"not a zip").expect("write");
+        for json in [false, true] {
+            for path in [dir.path().join("missing"), txt.clone()] {
+                let mut c = jarscope();
+                c.arg("mods");
+                if json {
+                    c.arg("--json");
+                }
+                let out = c.arg(&path).output().expect("run");
+                assert_eq!(out.status.code(), Some(2));
+                assert!(out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
+            }
+        }
+        let empty = TempDir::new().expect("tempdir");
+        let out = run(&["mods"], empty.path());
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("0 mods in 0 jars ("));
+
+        let d = TempDir::new().expect("tempdir");
+        mod_jar(d.path(), "fab.jar", "fabric.mod.json", FABRIC, 65);
+        std::fs::write(d.path().join("bad.jar"), b"garbage").expect("write");
+        let out = run(&["mods"], d.path());
+        assert_eq!(out.status.code(), Some(0));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("warning: "), "{err}");
+        assert!(err.contains("1 mod in 2 jars, 1 skipped ("), "{err}");
+    }
+
+    #[test]
+    fn closed_stdout_does_not_panic() {
+        let dir = mixed();
+        for json in [false, true] {
+            let mut args = vec!["mods"];
+            if json {
+                args.push("--json");
+            }
+            let mut child = Std::new(assert_cmd::cargo::cargo_bin("jarscope"))
+                .args(&args)
+                .arg(dir.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            drop(child.stdout.take());
+            let out = child.wait_with_output().expect("wait");
+            assert_ne!(out.status.code(), Some(101));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+        }
+    }
+
+    #[test]
+    fn help_lists_mods() {
+        let out = jarscope().arg("--help").output().expect("run");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("mods"));
+        let out = jarscope().args(["mods", "--help"]).output().expect("run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("Mods folder"), "{text}");
+    }
+}

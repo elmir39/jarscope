@@ -9,6 +9,7 @@ use crate::classfile::java_version;
 use crate::find::{ClassLocation, FindReport, Location, Query};
 use crate::jar::{EntryNames, JarInfo, JarReport};
 use crate::manifest::Manifest;
+use crate::mods::ModsReport;
 use crate::names::ClassName;
 use crate::render::{sorted_classes, sorted_names};
 
@@ -258,6 +259,77 @@ pub fn write_find(
             })
             .collect(),
         jars: report.jars,
+        skipped: report.skipped,
+        warnings: &report.warnings,
+    };
+    write_doc(out, &doc)
+}
+
+#[derive(Serialize)]
+struct ModView<'a> {
+    id: Option<&'a str>,
+    version: Option<&'a str>,
+    minecraft: Option<&'a str>,
+    java: Option<&'a str>,
+    provides: &'a [String],
+}
+
+#[derive(Serialize)]
+struct ModJarView<'a> {
+    path: String,
+    loader: Option<&'static str>,
+    metadata: Option<&'static str>,
+    loaders: Vec<&'static str>,
+    requires: Option<Requires>,
+    mods: Vec<ModView<'a>>,
+}
+
+#[derive(Serialize)]
+struct ModsDoc<'a> {
+    path: String,
+    loader: Option<&'static str>,
+    minecraft: Option<&'a str>,
+    java: Option<Requires>,
+    jars: Vec<ModJarView<'a>>,
+    skipped: usize,
+    warnings: &'a [String],
+}
+
+fn requires(major: u16) -> Requires {
+    Requires {
+        major,
+        java: java_version(major),
+    }
+}
+
+pub fn write_mods(out: &mut impl Write, dir: &Path, report: &ModsReport) -> io::Result<()> {
+    let doc = ModsDoc {
+        path: dir.display().to_string(),
+        loader: report.loader.map(|l| l.as_str()),
+        minecraft: report.minecraft.as_deref(),
+        java: report.java.map(requires),
+        jars: report
+            .jars
+            .iter()
+            .map(|j| ModJarView {
+                path: j.path.display().to_string(),
+                loader: j.loader.map(|l| l.as_str()),
+                metadata: j.metadata.map(|m| m.name()),
+                loaders: j.loaders.iter().map(|l| l.as_str()).collect(),
+                requires: j.required_major.map(requires),
+                mods: j
+                    .mods
+                    .iter()
+                    .map(|m| ModView {
+                        id: m.id.as_deref(),
+                        version: m.version.as_deref(),
+                        minecraft: m.minecraft.as_ref().map(|r| r.text.as_str()),
+                        java: m.java.as_ref().map(|r| r.text.as_str()),
+                        provides: &m.provides,
+                    })
+                    .collect(),
+            })
+            .collect(),
         skipped: report.skipped,
         warnings: &report.warnings,
     };
@@ -610,5 +682,63 @@ mod tests {
     fn find_no_matches() {
         let expected = "{\n  \"query\": \"a.B\",\n  \"pattern\": false,\n  \"matches\": [],\n  \"jars\": 0,\n  \"skipped\": 0,\n  \"warnings\": []\n}\n";
         assert_eq!(find_json("a.B", &FindReport::default()), expected);
+    }
+}
+
+#[cfg(test)]
+mod mods_tests {
+    use super::*;
+    use crate::modmeta::{Loader, MetadataFile, ModInfo, Requirement};
+    use crate::mods::ReportJar;
+    use std::path::PathBuf;
+
+    #[test]
+    fn mods_exact() {
+        let report = ModsReport {
+            loader: Some(Loader::Fabric),
+            minecraft: Some("1.21.1".into()),
+            java: Some(65),
+            jars: vec![
+                ReportJar {
+                    path: PathBuf::from("mods/a.jar"),
+                    loader: Some(Loader::Fabric),
+                    metadata: Some(MetadataFile::ALL[0]),
+                    loaders: vec![Loader::Fabric],
+                    required_major: Some(65),
+                    mods: vec![ModInfo {
+                        id: Some("a".into()),
+                        version: None,
+                        minecraft: Some(Requirement {
+                            text: "1.21".into(),
+                            range: None,
+                        }),
+                        java: None,
+                        provides: vec!["b".into()],
+                    }],
+                },
+                ReportJar {
+                    path: PathBuf::from("mods/x.jar"),
+                    loader: None,
+                    metadata: None,
+                    loaders: Vec::new(),
+                    required_major: None,
+                    mods: Vec::new(),
+                },
+            ],
+            skipped: 1,
+            warnings: vec!["w".into()],
+        };
+        let mut out = Vec::new();
+        write_mods(&mut out, Path::new("mods"), &report).expect("write");
+        let compact: String = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(
+            compact,
+            r#"{"path": "mods","loader": "fabric","minecraft": "1.21.1","java": {"major": 65,"java": "21"},"jars": [{"path": "mods/a.jar","loader": "fabric","metadata": "fabric.mod.json","loaders": ["fabric"],"requires": {"major": 65,"java": "21"},"mods": [{"id": "a","version": null,"minecraft": "1.21","java": null,"provides": ["b"]}]},{"path": "mods/x.jar","loader": null,"metadata": null,"loaders": [],"requires": null,"mods": []}],"skipped": 1,"warnings": ["w"]}"#
+        );
     }
 }

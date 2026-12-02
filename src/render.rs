@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::classfile::java_version;
 use crate::find::{FindReport, Location, Query};
 use crate::jar::{EntryNames, JarInfo, JarReport};
+use crate::mods::ModsReport;
 use crate::names::{ClassName, class_name, sort_classes, sort_for_list};
 
 const MAX_LISTED: usize = 10;
@@ -271,6 +272,110 @@ pub fn render_find_summary(report: &FindReport, elapsed: Duration) -> String {
     );
     if report.skipped > 0 {
         out.push_str(&format!(", {} skipped", thousands(report.skipped as u64)));
+    }
+    out.push_str(&format!(" ({:.2} s)\n", elapsed.as_secs_f64()));
+    out
+}
+
+fn cell(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn or_dash(s: Option<&str>) -> String {
+    s.map_or_else(|| "-".to_string(), cell)
+}
+
+pub fn render_mods(report: &ModsReport, full_path: bool) -> String {
+    let mut rows: Vec<[String; 6]> = Vec::new();
+    for jar in &report.jars {
+        let loader = jar.loader.map(|l| l.as_str());
+        let file = if full_path {
+            jar.path.display().to_string()
+        } else {
+            jar.path
+                .file_name()
+                .unwrap_or(jar.path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        };
+        let file = cell(&file);
+        let scanned = jar
+            .required_major
+            .map(|m| java_version(m).unwrap_or_else(|| m.to_string()));
+        let mut push =
+            |id: Option<&str>, version: Option<&str>, mc: Option<&str>, declared: Option<&str>| {
+                let java = scanned.as_deref().or(declared);
+                rows.push([
+                    or_dash(loader),
+                    or_dash(id),
+                    or_dash(version),
+                    or_dash(mc),
+                    or_dash(java),
+                    file.clone(),
+                ]);
+            };
+        if jar.mods.is_empty() {
+            push(None, None, None, None);
+        }
+        for m in &jar.mods {
+            push(
+                m.id.as_deref(),
+                m.version.as_deref(),
+                m.minecraft.as_ref().map(|r| r.text.as_str()),
+                m.java.as_ref().map(|r| r.text.as_str()),
+            );
+        }
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    let header = ["LOADER", "MOD ID", "VERSION", "MINECRAFT", "JAVA", "FILE"].map(String::from);
+    rows.insert(0, header);
+    let mut widths = [0usize; 5];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in &rows {
+        for (c, w) in row.iter().zip(widths) {
+            out.push_str(c);
+            out.extend(std::iter::repeat_n(' ', w - c.chars().count() + 2));
+        }
+        out.push_str(&row[5]);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn render_mods_summary(report: &ModsReport, elapsed: Duration) -> String {
+    let mut out = format!(
+        "{} in {}",
+        count(report.mod_count(), "mod", "mods"),
+        count(report.jars.len() + report.skipped, "jar", "jars")
+    );
+    if report.skipped > 0 {
+        out.push_str(&format!(", {} skipped", thousands(report.skipped as u64)));
+    }
+    let mut parts = Vec::new();
+    if let Some(l) = report.loader {
+        parts.push(l.as_str().to_string());
+    }
+    if let Some(v) = &report.minecraft {
+        parts.push(format!("Minecraft {}", cell(v)));
+    }
+    if let Some(m) = report.java {
+        parts.push(format!(
+            "Java {}",
+            java_version(m).unwrap_or_else(|| m.to_string())
+        ));
+    }
+    if !parts.is_empty() {
+        out.push_str(": ");
+        out.push_str(&parts.join(", "));
     }
     out.push_str(&format!(" ({:.2} s)\n", elapsed.as_secs_f64()));
     out
@@ -623,6 +728,105 @@ Uncompressed:           2.0 KB (2,005 bytes)
         assert_eq!(
             render_find_summary(&none, ms(4.7)),
             "0 matches in 800 jars, 2 skipped (4.70 s)\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mods_tests {
+    use super::*;
+    use crate::modmeta::{Loader, MetadataFile, ModInfo, Requirement};
+    use crate::mods::ReportJar;
+    use std::path::PathBuf;
+
+    fn req(text: &str) -> Option<Requirement> {
+        Some(Requirement {
+            text: text.into(),
+            range: None,
+        })
+    }
+
+    fn modinfo(id: &str, version: &str, mc: Option<&str>, java: Option<&str>) -> ModInfo {
+        ModInfo {
+            id: Some(id.into()),
+            version: Some(version.into()),
+            minecraft: mc.and_then(req),
+            java: java.and_then(req),
+            provides: Vec::new(),
+        }
+    }
+
+    fn jar(path: &str, major: Option<u16>, mods: Vec<ModInfo>) -> ReportJar {
+        ReportJar {
+            path: PathBuf::from(path),
+            loader: Some(Loader::Fabric),
+            metadata: Some(MetadataFile::ALL[0]),
+            loaders: vec![Loader::Fabric],
+            required_major: major,
+            mods,
+        }
+    }
+
+    fn sample() -> ModsReport {
+        let bare = ReportJar {
+            path: PathBuf::from("mods/plain.jar"),
+            loader: None,
+            metadata: None,
+            loaders: Vec::new(),
+            required_major: None,
+            mods: Vec::new(),
+        };
+        ModsReport {
+            jars: vec![
+                jar(
+                    "mods/a.jar",
+                    Some(65),
+                    vec![modinfo("a", "1\u{1b}[0m", Some("1.21 || 1.21.1"), None)],
+                ),
+                jar(
+                    "mods/api.jar",
+                    None,
+                    vec![modinfo("longer-id", "2", None, Some(">=21"))],
+                ),
+                bare,
+            ],
+            ..ModsReport::default()
+        }
+    }
+
+    #[test]
+    fn table_exact() {
+        let expected = "\
+LOADER  MOD ID     VERSION  MINECRAFT       JAVA  FILE
+fabric  a          1?[0m    1.21 || 1.21.1  21    a.jar
+fabric  longer-id  2        -               >=21  api.jar
+-       -          -        -               -     plain.jar
+";
+        assert_eq!(render_mods(&sample(), false), expected);
+        assert!(render_mods(&sample(), true).contains("mods/plain.jar\n"));
+        assert!(render_mods(&ModsReport::default(), false).is_empty());
+    }
+
+    #[test]
+    fn summaries() {
+        let t = Duration::from_millis(12);
+        let mut r = sample();
+        assert_eq!(render_mods_summary(&r, t), "2 mods in 3 jars (0.01 s)\n");
+        r.loader = Some(Loader::NeoForge);
+        r.minecraft = Some("1.21.1".into());
+        r.java = Some(65);
+        r.skipped = 2;
+        assert_eq!(
+            render_mods_summary(&r, t),
+            "2 mods in 5 jars, 2 skipped: neoforge, Minecraft 1.21.1, Java 21 (0.01 s)\n"
+        );
+        r.loader = None;
+        r.minecraft = None;
+        r.jars.truncate(1);
+        r.skipped = 0;
+        assert_eq!(
+            render_mods_summary(&r, t),
+            "1 mod in 1 jar: Java 21 (0.01 s)\n"
         );
     }
 }

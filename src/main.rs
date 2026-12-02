@@ -6,9 +6,11 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use jarscope::find::{Query, find};
 use jarscope::jar::{read_info, read_names, scan_jar};
-use jarscope::json::{write_find, write_info, write_list, write_version};
+use jarscope::json::{write_find, write_info, write_list, write_mods, write_version};
+use jarscope::mods::{analyze, scan_mods};
 use jarscope::render::{
-    render_find, render_find_summary, render_info, render_list, render_version,
+    render_find, render_find_summary, render_info, render_list, render_mods, render_mods_summary,
+    render_version,
 };
 
 #[derive(Parser)]
@@ -52,6 +54,13 @@ enum Command {
             help = "Also search JARs inside JARs (META-INF/jars, META-INF/jarjar, BOOT-INF/lib, WEB-INF/lib)"
         )]
         nested: bool,
+    },
+    #[command(
+        about = "List the Minecraft mods in a folder: loader, id, version, Minecraft and Java"
+    )]
+    Mods {
+        #[arg(help = "Mods folder (or a single JAR)")]
+        dir: PathBuf,
     },
 }
 
@@ -169,6 +178,26 @@ fn main() -> ExitCode {
                 write_stdout(&render_find(&report, &query), code)
             };
             let summary = render_find_summary(&report, elapsed);
+            let _ = write!(io::stderr().lock(), "{summary}");
+            code
+        }
+        Command::Mods { dir } => {
+            let start = Instant::now();
+            let report = match scan_mods(&dir) {
+                Ok(scan) => analyze(scan),
+                Err(err) => return fail(&err),
+            };
+            let elapsed = start.elapsed();
+            let code = if json {
+                write_json(|out| write_mods(out, &dir, &report))
+            } else {
+                let single = std::fs::metadata(&dir).is_ok_and(|m| m.is_file());
+                write_stdout(&render_mods(&report, single), ExitCode::SUCCESS)
+            };
+            for w in &report.warnings {
+                stderr_line(&format!("warning: {w}"));
+            }
+            let summary = render_mods_summary(&report, elapsed);
             let _ = write!(io::stderr().lock(), "{summary}");
             code
         }
