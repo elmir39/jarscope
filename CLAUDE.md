@@ -16,3 +16,4 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - macOS malloc serves blocks of ≤ 256 bytes per thread and size class; in folder scans avoid new small per-JAR allocations (see `cdir::SCRATCH_CAPACITY`).
 - `--json` changes only stdout; stderr (errors, warnings, `find`'s summary) and exit codes are the same in both modes.
 - JSON shapes live in `json.rs` (view structs / manual `Serialize`); never derive `Serialize` on report types, so internals can change without changing the JSON.
+- `mods` reads metadata in the same central-directory pass as the class scan (`scan_jar_with`), and walks it as `serde_json::Value` / `toml::Table`, never into structs: shapes vary (string-or-array), so an odd shape must give `None`, not an error.

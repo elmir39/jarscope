@@ -1,8 +1,8 @@
 # jarscope
 
 Fast JAR inspector for the command line. Answers questions about Java JAR files
-instantly, without starting a JVM: what Java a JAR needs, what is inside it, and which
-JAR in a whole folder contains a class.
+instantly, without starting a JVM: what Java a JAR needs, what is inside it, which JAR in
+a whole folder contains a class, and what a Minecraft mods folder contains.
 
 ```
 $ jarscope version guava-33.5.0-jre.jar
@@ -153,6 +153,99 @@ $ jarscope find --nested com.llamalad7.mixinextras.MixinExtrasBootstrap ~/Librar
 2 matches in 93 jars (0.01 s)
 ```
 
+### `jarscope mods <folder>`
+
+Summarizes a Minecraft mods folder: one row per mod with its loader, mod id, version, the
+Minecraft and Java versions it needs, and the file. It reads Fabric (`fabric.mod.json`),
+Quilt (`quilt.mod.json`), Forge (`META-INF/mods.toml`), NeoForge
+(`META-INF/neoforge.mods.toml`) and old Forge (`mcmod.info`) mods, and warns about what
+would stop the game from starting. In one pass over each JAR it reads the ZIP central
+directory, the first 8 bytes of each class (like `version`) and the metadata files, and it
+scans the JARs in parallel (like `find`).
+
+```
+$ jarscope mods ~/.minecraft/mods
+LOADER  MOD ID                     VERSION           MINECRAFT                   JAVA  FILE
+fabric  appleskin                  2.5.0+mc1.20      -                           17    appleskin-fabric-mc1.20-2.5.0.jar
+fabric  architectury               9.2.14            ~1.20-                      16    architectury-9.2.14-fabric.jar
+quilt   dynamic_fps                3.11.4            >=1.20.0 <=1.20.1           17    dynamic-fps-3.11.4+minecraft-1.20.0-quilt.jar
+fabric  veinminer                  2.0.7             >=1.20.1                    21    Veinminer-2.0.7.jar
+quilt   voicechat                  1.20.1-2.6.27     1.20.1                      17    voicechat-quilt-1.20.1-2.6.27.jar
+…
+warning: Veinminer-2.0.7.jar needs Java 21, most mods here need Java 17
+40 mods in 40 jars: quilt, Minecraft 1.20.1, Java 17 (0.01 s)
+```
+
+The table is on stdout. The warnings and the summary line go to stderr.
+
+| Column | Meaning |
+|---|---|
+| `LOADER` | `fabric`, `quilt`, `forge` or `neoforge`, from the metadata file that is shown |
+| `MOD ID`, `VERSION` | as declared; `-` when unknown |
+| `MINECRAFT` | the Minecraft version range the mod declares, as written; `-` when it declares none |
+| `JAVA` | the Java version its classes need, as `jarscope version` computes it. A JAR with no classes of its own (Fabric API keeps them all in nested JARs) shows the declared Java instead, e.g. `>=21` |
+| `FILE` | the file name |
+
+A JAR with several mods (Replay Mod ships 8) gets one row per mod. A JAR with no metadata
+(a library) or with metadata that can't be read still gets a row, with `-`. Rows are
+sorted by mod id.
+
+**Warnings.** The folder's loader, Minecraft version and Java version are the ones that
+more than half of the JARs agree on; a JAR that differs is named. With fewer than two JARs
+to compare, or no majority, nothing is compared. In the order printed:
+
+| Warning | Meaning |
+|---|---|
+| `warning: 2 jars provide mod id "sodium": a.jar, b.jar` | Two JARs have the same mod id (or one lists it under `provides`): usually two versions of one mod, which the game refuses to load |
+| `warning: x.jar is a forge mod, most mods here are fabric` | A mod for another loader |
+| `warning: x.jar is for Minecraft [1.16.4], most mods here are for 1.16.5` | The mod's declared range doesn't contain the folder's Minecraft version |
+| `warning: x.jar needs Java 21, most mods here need Java 17` | The mod's classes need a newer Java than the rest |
+| `warning: x.jar: cannot parse mcmod.info: …` | The metadata is malformed (the JAR is still listed); a bad JAR is `warning`ed and skipped |
+
+On Forge 1.16.5 a mod that declares `[1.16.4]` is flagged:
+
+```
+$ jarscope mods ~/.minecraft/mods
+LOADER  MOD ID                   VERSION               MINECRAFT          JAVA  FILE
+forge   ambientsounds            3.0.3                 -                  8     AmbientSounds_v3.1.9_mc1.16.5.jar
+forge   architectury             1.32.68               [1.16.2,)          8     architectury-1.32.68.jar
+forge   bookshelf                10.4.33               [1.16.5]           8     Bookshelf-Forge-1.16.5-10.4.33.jar
+…
+warning: EnchantmentDescriptions-1.16.5-7.1.20.jar is for Minecraft [1.16.4], most mods here are for 1.16.5
+42 mods in 40 jars: forge, Minecraft 1.16.5, Java 8 (0.02 s)
+```
+
+Rules worth knowing:
+
+- **Top level only.** Loaders read `mods/*.jar`, not subfolders, so `mods` does the same.
+  Hidden files (`._x.jar` from macOS) and `x.jar.disabled` are skipped. A single JAR can be
+  given instead of a folder. If a folder has no JARs but has a `mods/` subfolder, a warning
+  says so.
+- **`${file.jarVersion}`.** Forge replaces it with the manifest's `Implementation-Version`
+  at load time, and so does `mods`.
+- **A bare version in a Forge range means exactly that version.** `versionRange = "1.20.1"`
+  is shown and checked as `[1.20.1]`. Forge's Maven rules would treat it as a soft
+  recommendation that matches anything, but a mod author who writes it means that version.
+- **Quilt loads Fabric mods**, so a `fabric.mod.json` counts for both loaders. A folder of
+  Fabric mods is reported as `fabric`; add one Quilt-only mod (`quilt.mod.json`) and the
+  folder is reported as `quilt` (its Fabric mods still show as `fabric` rows, with no
+  warning).
+- **Several metadata files in one JAR.** Many mods ship `fabric.mod.json`, `mods.toml` and
+  `neoforge.mods.toml` together. The file for the folder's loader is shown; with no folder
+  loader, the first of Fabric, Quilt, NeoForge, Forge, old Forge. `--json` lists all the
+  loaders a JAR has metadata for.
+- **Old Forge (1.12.2 and older).** `mcmod.info` is free text and Forge never checks its
+  `mcversion`, so it is shown but not compared: an old-Forge folder has no Minecraft
+  version and no Minecraft warnings. In such a folder `mcmod.info` also wins over a stale
+  `mods.toml` that some JARs carry. A universal JAR that only ships `fabric.mod.json`
+  (CustomSkinLoader) is shown as a Fabric mod and warned about.
+- **The NeoForge hotfix rule.** NeoForge on Minecraft 1.21.1 also accepts a range that
+  contains 1.21 (Forge 1.19.2 does the same for 1.19.1), so JEI, Iris and MoreCulling with
+  `[1.21,1.21.1)` are not flagged.
+- Declared Java is shown but not compared with the classes. Mods, Fabric API's nested
+  JARs, dependencies and `provides` between mods are not checked, and mods inside mods
+  are not read.
+
 ### Errors and warnings
 
 Errors go to stderr with an `error: ` prefix and exit code 2. Bad inputs get one clear line:
@@ -205,6 +298,13 @@ overflow is caught.
 | 0 | At least one match |
 | 1 | No match |
 | 2 | Error: empty query, path missing or unreadable, or a single file that isn't a JAR |
+
+`mods`:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success, also with warnings, skipped JARs or an empty folder (it is a report, not a search) |
+| 2 | Error: path missing or unreadable, or a single file that isn't a JAR |
 
 Warnings go to stderr. `version`, `list` and `info` count every entry, duplicates
 included, like `unzip`. In a folder scan, a bad JAR is warned about and skipped, and the
@@ -375,6 +475,63 @@ $ jarscope find --json org.slf4j.Logger ~/.m2
 `"META-INF/versions/N"`, `"BOOT-INF/classes"` or `"WEB-INF/classes"`. No match gives
 `"matches": []` and exit code 1. The time is only in the summary line on stderr.
 
+`mods --json` (shortened):
+
+```
+$ jarscope mods --json mods
+{
+  "path": "mods",
+  "loader": "forge",
+  "minecraft": "1.16.5",
+  "java": {
+    "major": 52,
+    "java": "8"
+  },
+  "jars": [
+    {
+      "path": "mods/Bookshelf-Forge-1.16.5-10.4.33.jar",
+      "loader": "forge",
+      "metadata": "META-INF/mods.toml",
+      "loaders": [
+        "forge"
+      ],
+      "requires": {
+        "major": 52,
+        "java": "8"
+      },
+      "mods": [
+        {
+          "id": "bookshelf",
+          "version": "10.4.33",
+          "minecraft": "[1.16.5]",
+          "java": null,
+          "provides": []
+        }
+      ]
+    },
+    …
+  ],
+  "skipped": 0,
+  "warnings": [
+    "EnchantmentDescriptions-1.16.5-7.1.20.jar is for Minecraft [1.16.4], most mods here are for 1.16.5"
+  ]
+}
+```
+
+| Field | Type |
+|---|---|
+| `path` | string, the folder as given |
+| `loader`, `minecraft` | string, the folder's value (as in the summary line), or `null` when there is none |
+| `java` | `{ "major": number, "java": string }`, the folder's Java, or `null` |
+| `jars` | array, in the same order as the text rows |
+| `jars[].path` | string |
+| `jars[].loader`, `jars[].metadata` | string, the loader and file name of the metadata that is shown, or `null` without metadata |
+| `jars[].loaders` | array of strings, every loader the JAR has a metadata file for (a `fabric.mod.json` gives `fabric` only; the Quilt rule is not applied here) |
+| `jars[].requires` | `{ "major": number, "java": string }` as in `version --json`, or `null` for a JAR with no classes |
+| `jars[].mods` | array of `{ "id", "version", "minecraft", "java": string or null, "provides": [string] }`; `minecraft` and `java` are the declared ranges as written |
+| `skipped` | number of JARs that could not be read |
+| `warnings` | array of strings |
+
 **Stability.** Field names and types won't change. New fields may be added. The text of
 errors and warnings is not part of the format.
 
@@ -383,6 +540,9 @@ Examples with [jq](https://jqlang.org/):
 ```sh
 # JARs under the current folder that need a Java newer than 17 (zsh)
 for j in **/*.jar; do jarscope version --json "$j"; done | jq -r 'select(.requires.major > 61) | .path'
+
+# the mod ids in a folder that need a Java newer than 17
+jarscope mods --json ~/.minecraft/mods | jq -r '.jars[] | select(.requires.major > 61) | .mods[].id'
 
 # just the paths of the JARs that contain a class
 jarscope find --json org.slf4j.Logger ~/.m2 | jq -r '.matches[].path'
@@ -434,6 +594,20 @@ Finding `org.slf4j.Logger` in the 1,004 JARs of `~/.m2` (9 hits):
 | loop of `unzip -Z1` per JAR | 4.05 s | |
 | loop of `jar tf` per JAR | 42.4 s | |
 
+`mods` on folders of 40 real mods from Modrinth (measured on 2026-12-02, same setup):
+
+| Command | Time | Peak memory |
+|---|---|---|
+| `jarscope mods` Fabric 1.21.1 (40 JARs) | 14.3 ms | 7.2 MiB |
+| `jarscope mods` Quilt 1.20.1 (40 JARs) | 8.1 ms | 6.9 MiB |
+| `jarscope mods` Forge 1.20.1 (40 JARs) | 15.9 ms | 7.1 MiB |
+| `jarscope mods` NeoForge 1.21.1 (40 JARs) | 13.7 ms | 7.0 MiB |
+| `jarscope mods` Forge 1.12.2 (40 JARs, Replay Mod has 7,466 classes) | 23.4 ms | 7.2 MiB |
+| `jarscope mods` Forge 1.16.5 (40 JARs) | 15.3 ms | 7.0 MiB |
+| `jarscope mods` all 238 JARs in one folder | 48.0 ms | 8.5 MiB |
+| `jarscope mods --json`, same 238 JARs | 48.5 ms | 8.5 MiB |
+| `jarscope version` once per JAR, 40-JAR folders | 86 to 116 ms | |
+
 On `~/.gradle` (3,913 JARs among 99k files) `find` takes 0.93 s and 7.7 MiB.
 
 jarscope is faster than `unzip` and uses about the same memory on normal JARs. On huge JARs `info` uses less than `unzip` and `find` about the same; `list` uses more (7.17 vs 2.35 MiB for 50k entries) because it sorts the names.
@@ -441,11 +615,14 @@ jarscope is faster than `unzip` and uses about the same memory on normal JARs. O
 Checking 1,004 JARs, one process per JAR: `jarscope version` takes 1.77 s; `jar tf` (which
 only lists entries) takes 38.9 s.
 
-The release binary is about 0.95 MiB (999,344 bytes).
+The release binary is about 1.25 MiB (1,313,792 bytes); the `toml` parser for `mods` adds about 150 KB.
 
 ## Roadmap
 
-- Minecraft mod metadata (Fabric, Quilt, Forge, NeoForge)
+- Mods inside mods (Fabric `META-INF/jars/`, Forge `META-INF/jarjar/`) and dependency
+  checks (missing or too old required mods)
+- `dupes`: the same class in several JARs
+- Show a class's methods and fields (javap-lite)
 
 ## License
 
