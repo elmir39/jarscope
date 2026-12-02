@@ -4,6 +4,7 @@ pub mod find;
 pub mod jar;
 pub mod json;
 pub mod manifest;
+pub mod modmeta;
 pub mod names;
 pub mod ranges;
 pub mod render;
