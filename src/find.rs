@@ -150,7 +150,7 @@ pub struct FindReport {
     pub skipped: usize,
 }
 
-fn has_jar_extension(path: &Path) -> bool {
+pub(crate) fn has_jar_extension(path: &Path) -> bool {
     let name = path.as_os_str().as_encoded_bytes();
     name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".jar")
 }

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use common::{RawEntry, RawZip, class_bytes, manifest_bytes, raw_zip, stored_jar_bytes};
 use jarscope::find::{Query, search_jar};
 use jarscope::jar::{read_info, read_names, scan_jar};
+use jarscope::mods::scan_mod_jar;
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -60,6 +61,7 @@ impl Harness {
             let _ = read_names(path);
             let _ = search_jar(path, &self.exact, true);
             let _ = search_jar(path, &self.glob, true);
+            let _ = scan_mod_jar(path);
         }));
         assert!(
             result.is_ok(),
@@ -157,6 +159,8 @@ fn assert_valid(h: &Harness, bytes: &[u8], matches: usize) {
     let found = search_jar(&h.path, &h.glob, true).expect("search_jar");
     assert!(found.warnings.is_empty(), "{:?}", found.warnings);
     assert_eq!(found.matches.len(), matches, "{:?}", found.matches);
+    let mods = scan_mod_jar(&h.path).expect("scan_mod_jar");
+    assert!(mods.warnings.is_empty(), "{:?}", mods.warnings);
 }
 
 fn mutate_all(base: &[u8], matches: usize, seed: u64) {
@@ -334,6 +338,77 @@ fn random_bytes_with_an_end_record() {
             let cd_size = u32::try_from(len).expect("fits");
             bytes.extend(end_record(count, cd_size, 0));
             h.run(&bytes, "end record claiming", count.into());
+        }
+    }
+}
+
+const MOD_FILES: [(&str, &str); 5] = [
+    (
+        "fabric.mod.json",
+        r#"{"id":"a","depends":{"minecraft":[">=1.21- <1.21.2-","1.20.x"],"java":">=21"},"provides":["b"]}"#,
+    ),
+    (
+        "quilt.mod.json",
+        r#"{"quilt_loader":{"id":"a","depends":[{"id":"minecraft","versions":{"all":[">=1.20","<=1.20.1"]}}]}}"#,
+    ),
+    (
+        "META-INF/neoforge.mods.toml",
+        "[[mods]]\nmodId=\"a\"\n[[dependencies.a]]\nmodId=\"minecraft\"\nversionRange=\"[1.21,1.21.1)\"\n",
+    ),
+    (
+        "META-INF/mods.toml",
+        "[[mods]]\nmodId=\"a\"\nversion=\"${file.jarVersion}\"\n[[dependencies.a]]\nmodId=\"neoforge\"\n",
+    ),
+    (
+        "mcmod.info",
+        r#"{"modListVersion":2,"modList":[{"modid":"a","mcversion":"1.12.2"}]}"#,
+    ),
+];
+
+// Byte mutations of the archive almost always fail the CRC before a parser sees the text, so
+// the metadata is also mutated before zipping (valid CRC) to reach the parsers through the JAR.
+#[test]
+fn mod_jar_with_all_metadata_files() {
+    let manifest = manifest_bytes(&[("Implementation-Version", "1.0")]);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    add(&mut zip, "META-INF/MANIFEST.MF", &manifest, false);
+    for (i, (name, text)) in MOD_FILES.iter().enumerate() {
+        add(&mut zip, name, text.as_bytes(), i % 2 == 0);
+    }
+    add(&mut zip, "a/A.class", &class_bytes(0, 65), false);
+    let bytes = zip.finish().expect("finish").into_inner();
+    mutate_all(&bytes, 1, 0xA54F_F53A_5F1D_36F1);
+
+    let h = Harness::new();
+    std::fs::write(&h.path, &bytes).expect("write");
+    let jar = scan_mod_jar(&h.path).expect("scan_mod_jar");
+    assert_eq!(jar.metadata.len(), MOD_FILES.len());
+    assert!(jar.metadata.iter().all(|m| m.parsed && m.mods.len() == 1));
+    let mut rng = Rng(0x510E_527F_ADE6_82D1);
+    for (i, (name, text)) in MOD_FILES.iter().enumerate() {
+        let entries = |data: &[u8]| {
+            let mut entries = vec![RawEntry::new("META-INF/MANIFEST.MF", &manifest)];
+            entries.extend(
+                MOD_FILES
+                    .iter()
+                    .map(|(n, t)| RawEntry::new(n, if n == name { data } else { t.as_bytes() })),
+            );
+            raw_zip(&entries, &RawZip::default())
+        };
+        for cut in 0..text.len() {
+            h.run(
+                &entries(&text.as_bytes()[..cut]),
+                "metadata cut at",
+                i * 1000 + cut,
+            );
+        }
+        for case in 0..100 {
+            let mut data = text.as_bytes().to_vec();
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(data.len());
+                data[at] = rng.next() as u8;
+            }
+            h.run(&entries(&data), "metadata corruption", i * 1000 + case);
         }
     }
 }

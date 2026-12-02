@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::Context;
 
 use crate::cdir::{
-    CentralDirectory, ENTRY_READER_CAPACITY, EntryInfo, EntryReader, read_entry_until,
+    CentralDirectory, ENTRY_READER_CAPACITY, EntryInfo, EntryReader, read_entry, read_entry_until,
 };
 use crate::classfile::parse_header;
 use crate::manifest::{Manifest, parse_manifest};
@@ -57,7 +57,7 @@ pub fn classify(name: &str, is_dir: bool) -> EntryKind {
 
 const MANIFEST_NAME: &str = "META-INF/MANIFEST.MF";
 
-// Caps memory use on hostile or zip-bomb manifests.
+// Caps memory use on hostile or zip-bomb manifests and mod metadata files.
 const MANIFEST_LIMIT: u64 = 1 << 20;
 
 const HEADER_LEN: usize = 8;
@@ -151,7 +151,7 @@ fn manifest_or_warn(result: anyhow::Result<Manifest>, warnings: &mut Vec<String>
     })
 }
 
-const NO_CLASSES_NO_MANIFEST: &str = "no classes and no manifest, probably not a JAR";
+pub(crate) const NO_CLASSES_NO_MANIFEST: &str = "no classes and no manifest, probably not a JAR";
 
 pub(crate) fn open_cdir(path: &Path) -> anyhow::Result<CentralDirectory<BufReader<File>>> {
     CentralDirectory::new(BufReader::new(open_file(path)?)).with_context(|| invalid_jar(path))
@@ -197,6 +197,15 @@ pub fn read_names(path: &Path) -> anyhow::Result<EntryNames> {
 }
 
 pub fn scan_jar(path: &Path) -> anyhow::Result<JarReport> {
+    Ok(scan_jar_with(path, &[])?.0)
+}
+
+pub(crate) type EntryContents = Option<anyhow::Result<Vec<u8>>>;
+
+pub(crate) fn scan_jar_with(
+    path: &Path,
+    wanted: &[&str],
+) -> anyhow::Result<(JarReport, Vec<EntryContents>)> {
     let mut cd = open_cdir(path)?;
     // A second `File::open`, not `try_clone`: a cloned descriptor shares the file offset on
     // Unix, so the two buffered readers would move each other's position.
@@ -207,10 +216,16 @@ pub fn scan_jar(path: &Path) -> anyhow::Result<JarReport> {
     let mut multi_release = None;
     let mut manifest_entry = None;
     let mut has_class = false;
+    let mut found: Vec<Option<EntryInfo>> = vec![None; wanted.len()];
     let mut prefix = [0u8; HEADER_LEN];
     while let Some(entry) = cd.next_entry().with_context(|| invalid_jar(path))? {
         if entry.name == MANIFEST_NAME && multi_release.is_none() {
             manifest_entry = Some(entry.to_info());
+            continue;
+        }
+        if let Some(i) = wanted.iter().position(|&w| w == entry.name) {
+            // The last record wins, as for the manifest.
+            found[i] = Some(entry.to_info());
             continue;
         }
         has_class |= !entry.is_dir() && entry.name.ends_with(".class");
@@ -290,7 +305,21 @@ pub fn scan_jar(path: &Path) -> anyhow::Result<JarReport> {
     if !has_class && report.manifest.is_none() {
         report.warnings.push(NO_CLASSES_NO_MANIFEST.to_string());
     }
-    Ok(report)
+    let contents = found
+        .into_iter()
+        .map(|entry| entry.map(|entry| read_small_entry(reader.get_mut(), &entry)))
+        .collect();
+    Ok((report, contents))
+}
+
+fn read_small_entry<R: Read + Seek>(reader: &mut R, entry: &EntryInfo) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_entry(reader, entry, MANIFEST_LIMIT, &mut bytes)?;
+    // `read_entry` stops one byte past the cap and returns `Ok` without checking the CRC.
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        anyhow::bail!("is larger than 1 MiB");
+    }
+    Ok(bytes)
 }
 
 // A versioned class can come before the manifest, and with a duplicated manifest the last
