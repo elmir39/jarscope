@@ -5,4 +5,5 @@ pub mod jar;
 pub mod json;
 pub mod manifest;
 pub mod names;
+pub mod ranges;
 pub mod render;
