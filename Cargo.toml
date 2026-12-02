@@ -1,6 +1,6 @@
 [package]
 name = "jarscope"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Fast JAR inspector CLI in Rust: Java version, contents, manifest, class search and Minecraft mod metadata, no JVM needed."
 license = "MIT"
